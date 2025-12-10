@@ -209,22 +209,50 @@ def normalize_amount(amount_str: str) -> float:
 
 
 def generate_statement_hash(transactions: List[Dict]) -> str:
-    """Generate unique hash for statement to prevent duplicates"""
-    key = "".join(sorted([
-        f"{t.get('date') or t.get('date_of_transaction')}{t.get('amount') or t.get('transaction_amount')}"
-        for t in transactions
-    ]))
-    return hashlib.md5(key.encode()).hexdigest()
+    parts = []
+    for t in transactions:
+        date = t.get('date') or t.get('date_of_transaction')
+        amount = t.get('amount') or t.get('transaction_amount')
+        desc = (t.get('details') or t.get('transaction_description') or '')[:100]
+        parts.append(f"{date}|{amount}|{desc}")
+    key = "|".join(sorted(parts))
+    return hashlib.sha256(key.encode('utf-8')).hexdigest()
+
+
+def normalize_amount(amount_str: str) -> float:
+    """Robust version that works for both Kaspi and Halyk formats"""
+    if not amount_str:
+        return 0.0
+    # Remove spaces and plus sign
+    s = amount_str.replace(" ", "").replace("+", "").strip()
+    # If there is a comma AND a dot → dot is thousand separator
+    if "," in s and "." in s:
+        s = s.replace(".", "")          # remove thousands
+    # Replace remaining comma with dot
+    s = s.replace(",", ".")
+    # Remove any non-numeric chars except - and .
+    s = re.sub(r"[^\d\.\-]", "", s)
+    return float(s)
+
+
+def determine_halyk_type(amount: float, description: str) -> str:
+    """Simple logic to add a 'type' field like Kaspi has"""
+    desc_lower = description.lower()
+    if amount > 0:
+        return "Replenishment"
+    if "перевод" in desc_lower or "transfer" in desc_lower or "p2p" in desc_lower:
+        return "Transfers"
+    if "оплата" in desc_lower or "payment" in desc_lower or "qr" in desc_lower:
+        return "Payment"
+    return "Expense"
 
 
 def save_to_mongodb(bank: str, transactions: List[Dict]) -> Dict:
-    """Save parsed statement to MongoDB"""
     if db is None:
         return {"error": "MongoDB not connected"}
 
     stmt_hash = generate_statement_hash(transactions)
 
-    # Check if statement already exists
     existing = statements_col.find_one({"hash": stmt_hash})
     if existing:
         return {
@@ -232,47 +260,57 @@ def save_to_mongodb(bank: str, transactions: List[Dict]) -> Dict:
             "statement_id": str(existing["_id"])
         }
 
-    # Create statement document
+    # Save the full statement first
     statement_doc = {
         "bank": bank,
         "hash": stmt_hash,
         "upload_date": datetime.utcnow(),
         "total_transactions": len(transactions),
-        "transactions": transactions
+        "raw_transactions": transactions  # optional: keep original format too
     }
-
     result = statements_col.insert_one(statement_doc)
     statement_id = result.inserted_id
 
-    # Create normalized transaction documents
     norm_transactions = []
-    for t in transactions:
-        if bank == "kaspi":
-            # Parse date from DD.MM.YY to full date
-            date_parts = t["date"].split('.')
-            year = int('20' + date_parts[2])  # Assume 20xx century
-            full_date = datetime(year, int(date_parts[1]), int(date_parts[0]))
 
-            norm_transactions.append({
-                "statement_id": statement_id,
-                "bank": "kaspi",
-                "date": full_date,
-                "amount": normalize_amount(t["amount"]),
-                "type": t["transaction"],
-                "description": t["details"],
-                "upload_date": datetime.utcnow()
-            })
-        else:  # halyk
-            norm_transactions.append({
-                "statement_id": statement_id,
-                "bank": "halyk",
-                "date": datetime.strptime(t["date_of_transaction"], "%d.%m.%Y"),
-                "date_processing": datetime.strptime(t["date_of_processing"], "%d.%m.%Y"),
-                "amount": normalize_amount(t["transaction_amount"]),
-                "currency": t["transaction_currency"],
-                "description": t["transaction_description"],
-                "upload_date": datetime.utcnow()
-            })
+    for t in transactions:
+        try:
+            if bank == "kaspi":
+                date_parts = t["date"].split('.')
+                year = 2000 + int(date_parts[2])
+                full_date = datetime(year, int(date_parts[1]), int(date_parts[0]))
+
+                norm_transactions.append({
+                    "statement_id": statement_id,
+                    "bank": "kaspi",
+                    "date": full_date,
+                    "amount": normalize_amount(t["amount"]),
+                    "type": t["transaction"],
+                    "description": t["details"],
+                    "upload_date": datetime.utcnow()
+                })
+
+            elif bank == "halyk":
+                trans_date = datetime.strptime(t["date_of_transaction"], "%d.%m.%Y")
+                proc_date = datetime.strptime(t["date_of_processing"], "%d.%m.%Y")
+
+                amount = normalize_amount(t["transaction_amount"])
+                trans_type = determine_halyk_type(amount, t["transaction_description"])
+
+                norm_transactions.append({
+                    "statement_id": statement_id,
+                    "bank": "halyk",
+                    "date": trans_date,
+                    "date_processing": proc_date,
+                    "amount": amount,
+                    "currency": t.get("transaction_currency", "KZT"),
+                    "type": trans_type,                    # ← now exists!
+                    "description": t["transaction_description"],
+                    "upload_date": datetime.utcnow()
+                })
+        except Exception as e:
+            print(f"Failed to normalize transaction: {t} → {e}")
+            continue  # don't crash the whole upload because of one bad row
 
     if norm_transactions:
         transactions_col.insert_many(norm_transactions)
