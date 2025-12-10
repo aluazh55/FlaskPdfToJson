@@ -58,6 +58,17 @@
             <select id="to_year"><option value="">ГГГГ</option>{% for y in years %}<option value="{{ y }}" {% if to_year == y|string %}selected{% endif %}>{{ y }}</option>{% endfor %}</select>
         </div>
 
+        <div style="display: flex; gap: 10px; align-items: center; flex-wrap: wrap;">
+    <label>Категории:</label>
+    {% for cat in categories %}
+    <label style="font-weight: normal; margin: 0 8px; cursor: pointer;">
+        <input type="checkbox" value="{{ cat }}" onchange="applyFilter()"
+               {% if cat in selected_categories %}checked{% endif %}>
+        {{ cat }}
+    </label>
+    {% endfor %}
+</div>
+
         <button class="btn-apply" onclick="applyFilter()">Применить</button>
         <button class="btn-clear" onclick="clearFilter()">Очистить</button>
     </div>
@@ -114,18 +125,26 @@
 function applyFilter() {
     const params = new URLSearchParams();
 
+    // Банк
     const bank = document.getElementById('bank').value;
     if (bank) params.append('bank', bank);
 
+    // Даты
     ['from', 'to'].forEach(prefix => {
         const day = document.getElementById(prefix + '_day').value;
         const month = document.getElementById(prefix + '_month').value;
         const year = document.getElementById(prefix + '_year').value;
-
         if (day) params.append(prefix + '_day', day);
         if (month) params.append(prefix + '_month', month);
         if (year) params.append(prefix + '_year', year);
     });
+
+    // Категории (множественный выбор)
+    const selectedCats = Array.from(document.querySelectorAll('input[type="checkbox"]:checked'))
+                              .map(cb => cb.value);
+    if (selectedCats.length > 0) {
+        params.append('categories', selectedCats.join(','));
+    }
 
     window.location.href = '/dashboard?' + params.toString();
 }
