@@ -34,6 +34,11 @@
 <div class="container">
     <h1>Мои финансы</h1>
 
+    <div style="position:absolute; top:20px; right:20px;">
+    Привет, <b>{{ current_user.username }}</b> |
+    <a href="/logout">Выйти</a>
+</div>
+
     <div class="filters">
         <div>
             <label>Банк:</label>
@@ -116,7 +121,7 @@
     </table>
 
     <div class="footer-links">
-        <a href="/">Загрузить выписку</a> •
+        <a href="/index">Загрузить выписку</a> •
         <a href="/transactions">Все транзакции</a>
     </div>
 </div>

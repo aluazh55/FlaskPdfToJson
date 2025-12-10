@@ -2,14 +2,46 @@ import re
 import hashlib
 import PyPDF2
 from io import BytesIO
-from datetime import datetime
-from flask import Flask, request, jsonify, render_template
-from pymongo import MongoClient
-from typing import List, Dict
 from datetime import datetime, timedelta
-from dateutil.relativedelta import relativedelta  # pip install python-dateutil if needed
+from dateutil.relativedelta import relativedelta
+from typing import List, Dict
+from bson import ObjectId
+
+from flask import Flask, request, jsonify, render_template, redirect, url_for, flash
+
+from pymongo import MongoClient
+import bcrypt
+
+from flask_login import (
+    LoginManager, UserMixin,
+    login_user, login_required, logout_user, current_user
+)
+
+
 
 app = Flask(__name__)
+app.secret_key = "very-secret-12345!!!"
+# Инициализация Flask-Login
+login_manager = LoginManager()
+login_manager.init_app(app)
+login_manager.login_view = 'login'
+login_manager.login_message = "Сначала войдите в аккаунт"
+login_manager.login_message_category = "info"
+
+class User(UserMixin):
+    def __init__(self, user_doc):
+        self.id = str(user_doc["_id"])        # важно: строковый ID
+        self.username = user_doc["username"]
+
+@login_manager.user_loader
+def load_user(user_id):
+    try:
+        user_doc = users_col.find_one({"_id": ObjectId(user_id)})
+        if user_doc:
+            return User(user_doc)
+    except:
+        return None
+    return None
 
 # MongoDB Connection
 try:
@@ -19,6 +51,7 @@ try:
     db = client["bank_statements"]
     statements_col = db["statements"]
     transactions_col = db["transactions"]
+    users_col = db["users"]
     print("✅ Successfully connected to MongoDB")
     print(f"📂 Database: bank_statements")
     print(f"📄 Collections: statements, transactions")
@@ -250,29 +283,42 @@ def determine_halyk_type(amount: float, description: str) -> str:
 
 
 def save_to_mongodb(bank: str, transactions: List[Dict]) -> Dict:
+    # === Проверка подключения к БД ===
     if db is None:
         return {"error": "MongoDB not connected"}
 
+    # === Проверка авторизации пользователя ===
+    if current_user.is_anonymous:
+        return {"error": "User not authenticated"}
+
+    user_id = ObjectId(current_user.id)  # ← ID текущего пользователя
+
+    # === Проверка дубликата (только среди своих выписок!) ===
     stmt_hash = generate_statement_hash(transactions)
 
-    existing = statements_col.find_one({"hash": stmt_hash})
+    existing = statements_col.find_one({
+        "hash": stmt_hash,
+        "user_id": user_id  # ← только у этого пользователя
+    })
     if existing:
         return {
             "already_exists": True,
             "statement_id": str(existing["_id"])
         }
 
-    # Save the full statement first
+    # === Сохраняем саму выписку ===
     statement_doc = {
+        "user_id": user_id,                    # ← привязываем к пользователю
         "bank": bank,
         "hash": stmt_hash,
         "upload_date": datetime.utcnow(),
         "total_transactions": len(transactions),
-        "raw_transactions": transactions  # optional: keep original format too
+        "raw_transactions": transactions
     }
     result = statements_col.insert_one(statement_doc)
     statement_id = result.inserted_id
 
+    # === Нормализуем и сохраняем каждую транзакцию ===
     norm_transactions = []
 
     for t in transactions:
@@ -283,6 +329,7 @@ def save_to_mongodb(bank: str, transactions: List[Dict]) -> Dict:
                 full_date = datetime(year, int(date_parts[1]), int(date_parts[0]))
 
                 norm_transactions.append({
+                    "user_id": user_id,             # ← обязательно!
                     "statement_id": statement_id,
                     "bank": "kaspi",
                     "date": full_date,
@@ -295,34 +342,35 @@ def save_to_mongodb(bank: str, transactions: List[Dict]) -> Dict:
             elif bank == "halyk":
                 trans_date = datetime.strptime(t["date_of_transaction"], "%d.%m.%Y")
                 proc_date = datetime.strptime(t["date_of_processing"], "%d.%m.%Y")
-
                 amount = normalize_amount(t["transaction_amount"])
                 trans_type = determine_halyk_type(amount, t["transaction_description"])
 
                 norm_transactions.append({
+                    "user_id": user_id,             # ← обязательно!
                     "statement_id": statement_id,
                     "bank": "halyk",
                     "date": trans_date,
                     "date_processing": proc_date,
                     "amount": amount,
                     "currency": t.get("transaction_currency", "KZT"),
-                    "type": trans_type,                    # ← now exists!
+                    "type": trans_type,
                     "description": t["transaction_description"],
                     "upload_date": datetime.utcnow()
                 })
         except Exception as e:
-            print(f"Failed to normalize transaction: {t} → {e}")
-            continue  # don't crash the whole upload because of one bad row
+            print(f"Ошибка при обработке транзакции: {t} → {e}")
+            continue
 
+    # === Сохраняем все транзакции одним запросом ===
     if norm_transactions:
         transactions_col.insert_many(norm_transactions)
 
     return {
         "already_exists": False,
         "statement_id": str(statement_id),
-        "transactions_saved": len(norm_transactions)
+        "transactions_saved": len(norm_transactions),
+        "message": "Выписка успешно сохранена"
     }
-
 
 @app.route('/parse-pdf', methods=['POST'])
 def parse_pdf_endpoint():
@@ -370,6 +418,15 @@ def parse_pdf_endpoint():
 
 
 @app.route('/')
+def landing():
+
+    if not current_user.is_anonymous:
+        return redirect(url_for('dashboard'))
+
+    return render_template('landing.html')
+
+
+@app.route('/index')
 def index():
     return render_template('index.html')
 
@@ -448,6 +505,59 @@ def get_transactions():
         "transactions": transactions
     })
 
+@app.route('/register', methods=['GET', 'POST'])
+def register():
+    if request.method == 'POST':
+        data = request.form
+        username = data['username'].strip()
+        password = data['password']
+
+        if users_col.find_one({"username": username}):
+            return render_template('register.html', error="Это имя уже занято")
+
+        # Хэшируем пароль
+        hashed = bcrypt.hashpw(password.encode('utf-8'), bcrypt.gensalt())
+
+        user_doc = {
+            "username": username,
+            "password_hash": hashed,
+            "created_at": datetime.utcnow()
+        }
+        result = users_col.insert_one(user_doc)
+
+        # Автовход после регистрации
+        user = User(user_doc.copy())
+        user.id = str(result.inserted_id)
+        login_user(user)
+        return redirect('/dashboard')
+
+    return render_template('register.html')
+
+
+@app.route('/login', methods=['GET', 'POST'])
+def login():
+    if request.method == 'POST':
+        username = request.form['username']
+        password = request.form['password'].encode('utf-8')
+
+        user_doc = users_col.find_one({"username": username})
+        if user_doc and bcrypt.checkpw(password, user_doc["password_hash"]):
+            user = User(user_doc)
+            login_user(user)
+            return redirect('/dashboard')
+        else:
+            return render_template('login.html', error="Неверное имя или пароль")
+
+    return render_template('login.html')
+
+
+@app.route('/logout')
+@login_required
+def logout():
+    logout_user()
+    return redirect('/login')
+
+
 @app.route('/dashboard')
 def dashboard():
     if db is None:
@@ -466,7 +576,7 @@ def dashboard():
     to_month = request.args.get('to_month')
     to_year = request.args.get('to_year')
 
-    query = {}
+    query = {"user_id": ObjectId(current_user.id)}
     if bank_filter:
         query['bank'] = bank_filter
 
@@ -508,6 +618,7 @@ def dashboard():
         print(f"Date error: {e}")
 
     # === Получаем транзакции ===
+    query["user_id"] = ObjectId(current_user.id)
     transactions = list(transactions_col.find(query)
                         .sort("date", -1)
                         .limit(1000))

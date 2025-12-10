@@ -20,7 +20,10 @@
 <header>
  <nav>
    <a href="/dashboard">Посмотреть итоги (доходы/расходы)</a>|
-   <a href="/transactions">Посмотреть транзакции</a>
+   <div style="position:absolute; top:20px; right:20px;">
+    Привет, <b>{{ current_user.username }}</b> |
+    <a href="/logout">Выйти</a>
+</div>
  </nav>
 </header>
 <body class="bg-gray-50 min-h-screen py-12">
