@@ -6,6 +6,8 @@ from datetime import datetime
 from flask import Flask, request, jsonify, render_template
 from pymongo import MongoClient
 from typing import List, Dict
+from datetime import datetime, timedelta
+from dateutil.relativedelta import relativedelta  # pip install python-dateutil if needed
 
 app = Flask(__name__)
 
@@ -445,6 +447,110 @@ def get_transactions():
         "total": len(transactions),
         "transactions": transactions
     })
+
+@app.route('/dashboard')
+
+def dashboard():
+    if db is None:
+        return "MongoDB not connected", 500
+
+    # === Параметры ===
+    bank_filter = request.args.get('bank')
+
+    # От даты
+    from_day = request.args.get('from_day')
+    from_month = request.args.get('from_month')
+    from_year = request.args.get('from_year')
+
+    # До даты
+    to_day = request.args.get('to_day')
+    to_month = request.args.get('to_month')
+    to_year = request.args.get('to_year')
+
+    query = {}
+    if bank_filter:
+        query['bank'] = bank_filter
+
+    # === Формируем диапазон дат ===
+    date_filter = {}
+
+    try:
+        # "От" дата
+        if from_year and from_month and from_day:
+            start = datetime(int(from_year), int(from_month), int(from_day))
+            date_filter['$gte'] = start
+        elif from_year and from_month:
+            start = datetime(int(from_year), int(from_month), 1)
+            date_filter['$gte'] = start
+        elif from_year:
+            start = datetime(int(from_year), 1, 1)
+            date_filter['$gte'] = start
+
+        # "До" дата (включительно до конца дня)
+        if to_year and to_month and to_day:
+            end = datetime(int(to_year), int(to_month), int(to_day)) + timedelta(days=1) - timedelta(seconds=1)
+            date_filter['$lte'] = end
+        elif to_year and to_month:
+            next_month = int(to_month) + 1 if int(to_month) < 12 else 1
+            next_year = int(to_year) if int(to_month) < 12 else int(to_year) + 1
+            end = datetime(next_year, next_month, 1) - timedelta(seconds=1)
+            date_filter['$lte'] = end
+        elif to_year:
+            end = datetime(int(to_year) + 1, 1, 1) - timedelta(seconds=1)
+            date_filter['$lte'] = end
+        else:
+            # По умолчанию — до сегодня
+            today = datetime(2025, 12, 10)  # Текущая дата по условию
+            date_filter['$lte'] = today.replace(hour=23, minute=59, second=59)
+
+        if date_filter:
+            query['date'] = date_filter
+
+    except Exception as e:
+        print(f"Date parsing error: {e}")
+
+    # === Получаем транзакции ===
+    transactions = list(transactions_col.find(query)
+                        .sort("date", -1)
+                        .limit(1000))
+
+    # === Подсчёт ===
+    total_earned = sum(t['amount'] for t in transactions if t['amount'] > 0)
+    total_spent = abs(sum(t['amount'] for t in transactions if t['amount'] < 0))
+    net_balance = total_earned - total_spent
+
+    kaspi = [t for t in transactions if t.get('bank') == 'kaspi']
+    halyk = [t for t in transactions if t.get('bank') == 'halyk']
+
+    kaspi_earned = sum(t['amount'] for t in kaspi if t['amount'] > 0)
+    kaspi_spent = abs(sum(t['amount'] for t in kaspi if t['amount'] < 0))
+    halyk_earned = sum(t['amount'] for t in halyk if t['amount'] > 0)
+    halyk_spent = abs(sum(t['amount'] for t in halyk if t['amount'] < 0))
+
+    # Форматируем
+    for t in transactions:
+        t['_id'] = str(t['_id'])
+        t['date'] = t['date'].strftime('%d.%m.%Y')
+        if t.get('date_processing'):
+            t['date_processing'] = t['date_processing'].strftime('%d.%m.%Y')
+
+    # Генерируем списки
+    all_dates = [t['date'] for t in transactions_col.find({}, {'date': 1})]
+    years = sorted({d.year for d in all_dates}, reverse=True) if all_dates else [2025]
+    months = list(range(1, 13))
+    days = list(range(1, 32))
+
+    return render_template('dashboard.html',
+                         transactions=transactions,
+                         total_earned=total_earned,
+                         total_spent=total_spent,
+                         net_balance=net_balance,
+                         kaspi_earned=kaspi_earned, kaspi_spent=kaspi_spent,
+                         halyk_earned=halyk_earned, halyk_spent=halyk_spent,
+                         bank_filter=bank_filter,
+                         from_day=from_day, from_month=from_month, from_year=from_year,
+                         to_day=to_day, to_month=to_month, to_year=to_year,
+                         years=years, months=months, days=days)
 
 
 if __name__ == '__main__':
