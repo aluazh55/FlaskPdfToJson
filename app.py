@@ -2,57 +2,62 @@ from flask import Flask, request, jsonify
 import re
 import PyPDF2
 from io import BytesIO
+from PyPDF2 import PdfReader
 
 app = Flask(__name__)
 
 
-def parse_kaspi_statement(pdf_file):
-    """Parse Kaspi Bank PDF statement and extract transactions"""
 
-    # Read PDF content
-    pdf_reader = PyPDF2.PdfReader(pdf_file)
-    text = ""
-    for page in pdf_reader.pages:
-        text += page.extract_text()
+def parse_kaspi_statement(pdf_path):
+    # 1. Считываем весь PDF полностью
+    reader = PdfReader(pdf_path)
+    full_text = ""
+    for page in reader.pages:
+        full_text += page.extract_text() + "\n"
 
-    # Find the transactions section (starts after "Date Amount Transaction Details")
-    lines = text.split('\n')
+    # 2. Удаляем footer в глобальном тексте
+    footer_patterns = [
+        r"JSC «Kaspi Bank»",
+        r"BIC\s+CASPKZKA",
+        r"www\.kaspi\.kz"
+    ]
+    for p in footer_patterns:
+        full_text = re.sub(p, "", full_text, flags=re.IGNORECASE)
+
+    # 3. Общая регулярка для поиска всех транзакций сразу
+    # Каждая транзакция начинается с DD.MM.YY
+    transaction_regex = re.compile(
+        r"(\d{2}\.\d{2}\.\d{2})"             # дата
+        r"\s+([+-]\s*\d[\d\s]*,\d{2})"       # сумма
+        r"\s+₸?\s*(Purchases|Replenishment|Transfer|Payment)"  # тип
+        r"\s+([^\d]{1}.*?)(?=\d{2}\.\d{2}\.\d{2}|$)",           # детали до следующей даты
+        flags=re.DOTALL
+    )
 
     transactions = []
-    in_transaction_section = False
 
-    # Pattern to match transaction lines
-    # Format: DD.MM.YY +/- amount ₸ Transaction_Type Details
-    transaction_pattern = r'^(\d{2}\.\d{2}\.\d{2})\s+([\+\-]\s*[\d\s,]+,\d{2})\s*₸\s+(\w+)\s+(.+)$'
+    for match in transaction_regex.finditer(full_text):
+        date = match.group(1)
+        amount = match.group(2).replace(" ", "")
+        transaction_type = match.group(3)
+        details = match.group(4).strip()
 
-    for line in lines:
-        line = line.strip()
+        # --- очистка details ---
+        details = re.sub(r"[,.]\s*[,.]", "", details)
+        details = re.sub(r"\s+", " ", details)
+        # Удаляем финальную запятую
+        details = re.sub(r",\s*$", "", details)
+        details = details.replace(" ,", ",").replace(", ", ", ")
+        details = details.strip()
+        # -----------------------
 
-        # Start processing after we find the header
-        if 'Date Amount Transaction Details' in line or 'Date Amount Transaction' in line:
-            in_transaction_section = True
-            continue
 
-        # Skip empty lines and footer info
-        if not line or line.startswith('JSC «Kaspi Bank»') or 'blocked' in line.lower():
-            continue
-
-        if in_transaction_section:
-            # Try to match transaction pattern
-            match = re.match(transaction_pattern, line)
-
-            if match:
-                date = match.group(1)
-                amount = match.group(2).strip()
-                transaction_type = match.group(3)
-                details = match.group(4).strip()
-
-                transactions.append({
-                    "date": date,
-                    "amount": amount,
-                    "transaction": transaction_type,
-                    "details": details
-                })
+        transactions.append({
+            "date": date,
+            "amount": amount,
+            "transaction": transaction_type,
+            "details": details
+        })
 
     return transactions
 
