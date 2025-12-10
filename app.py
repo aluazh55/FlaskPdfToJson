@@ -1,8 +1,9 @@
-from flask import Flask, request, jsonify
+
 import re
 import PyPDF2
 from io import BytesIO
 from PyPDF2 import PdfReader
+from flask import Flask, request, jsonify, render_template, send_from_directory
 from typing import List, Dict, Optional
 app = Flask(__name__)
 
@@ -241,34 +242,37 @@ def parse_pdf_endpoint():
         return jsonify({"error": str(e)}), 500
 
 
-@app.route('/parse-pdf-from-path', methods=['POST'])
-@app.route('/parse-pdf-from-path', methods=['POST'])
-def parse_pdf_from_path():
-    """Endpoint to parse PDF from file path"""
+# @app.route('/parse-pdf-from-path', methods=['POST'])
+# @app.route('/parse-pdf-from-path', methods=['POST'])
+# def parse_pdf_from_path():
+#     """Endpoint to parse PDF from file path"""
+#
+#     data = request.get_json()
+#
+#     if not data or 'file_path' not in data:
+#         return jsonify({"error": "file_path required in JSON body"}), 400
+#
+#     try:
+#         with open(data['file_path'], 'rb') as file:
+#             result = parse_pdf(file)
+#
+#         return jsonify({
+#             "success": True,
+#             "bank": result["bank"],
+#             "total_transactions": len(result["transactions"]),
+#             "transactions": result["transactions"]
+#         })
+#
+#     except FileNotFoundError:
+#         return jsonify({"error": "File not found"}), 404
+#     except Exception as e:
+#         return jsonify({"error": str(e)}), 500
 
-    data = request.get_json()
+@app.route('/')
+def index():
+    return render_template('index.html')
 
-    if not data or 'file_path' not in data:
-        return jsonify({"error": "file_path required in JSON body"}), 400
-
-    try:
-        with open(data['file_path'], 'rb') as file:
-            result = parse_pdf(file)
-
-        return jsonify({
-            "success": True,
-            "bank": result["bank"],
-            "total_transactions": len(result["transactions"]),
-            "transactions": result["transactions"]
-        })
-
-    except FileNotFoundError:
-        return jsonify({"error": "File not found"}), 404
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
-
-
-@app.route('/', methods=['GET'])
+@app.route('/home', methods=['GET'])
 def home():
     """Home endpoint with usage instructions"""
     return jsonify({
