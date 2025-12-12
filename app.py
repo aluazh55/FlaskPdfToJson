@@ -17,8 +17,6 @@ from flask_login import (
     login_user, login_required, logout_user, current_user
 )
 
-
-
 app = Flask(__name__)
 app.secret_key = "very-secret-12345!!!"
 # Инициализация Flask-Login
@@ -28,10 +26,12 @@ login_manager.login_view = 'login'
 login_manager.login_message = "Сначала войдите в аккаунт"
 login_manager.login_message_category = "info"
 
+
 class User(UserMixin):
     def __init__(self, user_doc):
-        self.id = str(user_doc["_id"])        # важно: строковый ID
+        self.id = str(user_doc["_id"])  # важно: строковый ID
         self.username = user_doc["username"]
+
 
 @login_manager.user_loader
 def load_user(user_id):
@@ -42,6 +42,7 @@ def load_user(user_id):
     except:
         return None
     return None
+
 
 # MongoDB Connection
 try:
@@ -262,7 +263,7 @@ def normalize_amount(amount_str: str) -> float:
     s = amount_str.replace(" ", "").replace("+", "").strip()
     # If there is a comma AND a dot → dot is thousand separator
     if "," in s and "." in s:
-        s = s.replace(".", "")          # remove thousands
+        s = s.replace(".", "")  # remove thousands
     # Replace remaining comma with dot
     s = s.replace(",", ".")
     # Remove any non-numeric chars except - and .
@@ -308,7 +309,7 @@ def save_to_mongodb(bank: str, transactions: List[Dict]) -> Dict:
 
     # === Сохраняем саму выписку ===
     statement_doc = {
-        "user_id": user_id,                    # ← привязываем к пользователю
+        "user_id": user_id,  # ← привязываем к пользователю
         "bank": bank,
         "hash": stmt_hash,
         "upload_date": datetime.utcnow(),
@@ -329,7 +330,7 @@ def save_to_mongodb(bank: str, transactions: List[Dict]) -> Dict:
                 full_date = datetime(year, int(date_parts[1]), int(date_parts[0]))
 
                 norm_transactions.append({
-                    "user_id": user_id,             # ← обязательно!
+                    "user_id": user_id,  # ← обязательно!
                     "statement_id": statement_id,
                     "bank": "kaspi",
                     "date": full_date,
@@ -346,7 +347,7 @@ def save_to_mongodb(bank: str, transactions: List[Dict]) -> Dict:
                 trans_type = determine_halyk_type(amount, t["transaction_description"])
 
                 norm_transactions.append({
-                    "user_id": user_id,             # ← обязательно!
+                    "user_id": user_id,  # ← обязательно!
                     "statement_id": statement_id,
                     "bank": "halyk",
                     "date": trans_date,
@@ -371,6 +372,7 @@ def save_to_mongodb(bank: str, transactions: List[Dict]) -> Dict:
         "transactions_saved": len(norm_transactions),
         "message": "Выписка успешно сохранена"
     }
+
 
 @app.route('/parse-pdf', methods=['POST'])
 def parse_pdf_endpoint():
@@ -419,7 +421,6 @@ def parse_pdf_endpoint():
 
 @app.route('/')
 def landing():
-
     if not current_user.is_anonymous:
         return redirect(url_for('dashboard'))
 
@@ -494,7 +495,9 @@ def get_transactions():
 
     for t in transactions:
         t["_id"] = str(t["_id"])
-        t["statement_id"] = str(t["statement_id"])
+        t["user_id"] = str(t["user_id"])  # Конвертируем ObjectId в строку
+        if t.get("statement_id"):
+            t["statement_id"] = str(t["statement_id"])
         t["date"] = t["date"].strftime("%d.%m.%Y")
         if "date_processing" in t:
             t["date_processing"] = t["date_processing"].strftime("%d.%m.%Y")
@@ -504,6 +507,7 @@ def get_transactions():
         "total": len(transactions),
         "transactions": transactions
     })
+
 
 @app.route('/register', methods=['GET', 'POST'])
 def register():
@@ -558,17 +562,124 @@ def logout():
     return redirect('/login')
 
 
+# ============ CRUD ОПЕРАЦИИ ДЛЯ ТРАНЗАКЦИЙ ============
+
+@app.route('/transaction/add', methods=['POST'])
+@login_required
+def add_transaction():
+    """Добавить транзакцию вручную"""
+    try:
+        data = request.form
+
+        # Парсим дату
+        date_str = data.get('date')
+        trans_date = datetime.strptime(date_str, '%Y-%m-%d')
+
+        # Получаем данные
+        amount = float(data.get('amount', 0))
+        bank = data.get('bank', 'manual')
+        trans_type = data.get('type', 'Expense')
+        description = data.get('description', '').strip()
+
+        # Создаём транзакцию
+        transaction = {
+            "user_id": ObjectId(current_user.id),
+            "statement_id": None,  # Ручная транзакция без выписки
+            "bank": bank,
+            "date": trans_date,
+            "amount": amount,
+            "type": trans_type,
+            "description": description,
+            "upload_date": datetime.utcnow(),
+            "is_manual": True  # Метка ручной транзакции
+        }
+
+        result = transactions_col.insert_one(transaction)
+        print(f"✅ Транзакция добавлена: {result.inserted_id}")
+        flash('Транзакция успешно добавлена', 'success')
+
+    except Exception as e:
+        print(f"❌ Ошибка при добавлении: {e}")
+        flash(f'Ошибка при добавлении: {str(e)}', 'error')
+
+    return redirect('/dashboard')
+
+
+@app.route('/transaction/edit/<transaction_id>', methods=['POST'])
+@login_required
+def edit_transaction(transaction_id):
+    """Редактировать транзакцию"""
+    try:
+        data = request.form
+
+        # Проверяем права доступа
+        transaction = transactions_col.find_one({
+            "_id": ObjectId(transaction_id),
+            "user_id": ObjectId(current_user.id)
+        })
+
+        if not transaction:
+            flash('Транзакция не найдена', 'error')
+            return redirect('/dashboard')
+
+        # Обновляем данные
+        date_str = data.get('date')
+        trans_date = datetime.strptime(date_str, '%Y-%m-%d')
+
+        update_data = {
+            "date": trans_date,
+            "amount": float(data.get('amount', 0)),
+            "bank": data.get('bank', 'manual'),
+            "type": data.get('type', 'Expense'),
+            "description": data.get('description', '').strip()
+        }
+
+        transactions_col.update_one(
+            {"_id": ObjectId(transaction_id)},
+            {"$set": update_data}
+        )
+
+        flash('Транзакция успешно обновлена', 'success')
+
+    except Exception as e:
+        flash(f'Ошибка при редактировании: {str(e)}', 'error')
+
+    return redirect('/dashboard')
+
+
+@app.route('/transaction/delete/<transaction_id>', methods=['POST'])
+@login_required
+def delete_transaction(transaction_id):
+    """Удалить транзакцию"""
+    try:
+        result = transactions_col.delete_one({
+            "_id": ObjectId(transaction_id),
+            "user_id": ObjectId(current_user.id)
+        })
+
+        if result.deleted_count > 0:
+            flash('Транзакция успешно удалена', 'success')
+        else:
+            flash('Транзакция не найдена', 'error')
+
+    except Exception as e:
+        flash(f'Ошибка при удалении: {str(e)}', 'error')
+
+    return redirect('/dashboard')
+
+
 @app.route('/dashboard')
+@login_required
 def dashboard():
     if db is None:
         return "MongoDB not connected", 500
 
     # === Параметры ===
     bank_filter = request.args.get('bank')
-    categories_param = request.args.get('categories')  # "Purchases,Transfers"
+    categories_param = request.args.get('categories')
     selected_categories = categories_param.split(',') if categories_param else []
 
-    # От / До даты (как раньше)
+    # От / До даты
     from_day = request.args.get('from_day')
     from_month = request.args.get('from_month')
     from_year = request.args.get('from_year')
@@ -577,6 +688,11 @@ def dashboard():
     to_year = request.args.get('to_year')
 
     query = {"user_id": ObjectId(current_user.id)}
+
+    # Отладка: сколько всего транзакций у пользователя
+    total_user_transactions = transactions_col.count_documents({"user_id": ObjectId(current_user.id)})
+    print(f"🔍 Всего транзакций пользователя {current_user.username}: {total_user_transactions}")
+
     if bank_filter:
         query['bank'] = bank_filter
 
@@ -584,7 +700,7 @@ def dashboard():
     if selected_categories:
         query['type'] = {'$in': selected_categories}
 
-    # === Диапазон дат (как в предыдущей версии) ===
+    # === Диапазон дат ===
     date_filter = {}
     try:
         if from_year and from_month and from_day:
@@ -609,8 +725,8 @@ def dashboard():
             end = datetime(int(to_year) + 1, 1, 1) - timedelta(seconds=1)
             date_filter['$lte'] = end
         else:
-            today = datetime(2025, 12, 10, 23, 59, 59)
-            date_filter['$lte'] = today
+            # Без верхней границы - показываем все до сегодня и будущие
+            pass
 
         if date_filter:
             query['date'] = date_filter
@@ -618,10 +734,12 @@ def dashboard():
         print(f"Date error: {e}")
 
     # === Получаем транзакции ===
-    query["user_id"] = ObjectId(current_user.id)
+    print(f"🔍 Query: {query}")
     transactions = list(transactions_col.find(query)
                         .sort("date", -1)
                         .limit(1000))
+
+    print(f"🔍 Найдено транзакций после фильтров: {len(transactions)}")
 
     # === Подсчёт ===
     total_earned = sum(t['amount'] for t in transactions if t['amount'] > 0)
@@ -636,39 +754,34 @@ def dashboard():
     halyk_earned = sum(t['amount'] for t in halyk if t['amount'] > 0)
     halyk_spent = abs(sum(t['amount'] for t in halyk if t['amount'] < 0))
 
-    # Форматируем
+    # Форматируем для отображения
     for t in transactions:
         t['_id'] = str(t['_id'])
-        t['date'] = t['date'].strftime('%d.%m.%Y')
+        t['date_str'] = t['date'].strftime('%d.%m.%Y')
+        t['date_input'] = t['date'].strftime('%Y-%m-%d')  # Для input type="date"
         if t.get('date_processing'):
             t['date_processing'] = t['date_processing'].strftime('%d.%m.%Y')
 
     # === Доступные категории ===
-    all_types = transactions_col.distinct('type')
-    common_categories = ['Purchases', 'Transfers', 'Replenishment', 'Expense', 'Payment']
-    categories = sorted(set(all_types) & set(common_categories)) or all_types
-    if 'Unknown' in categories:
-        categories.remove('Unknown')
-    categories = ['Transfers', 'Replenishment', 'Purchases', 'Expense', 'Payment']  # фиксированный порядок
+    categories = ['Transfers', 'Replenishment', 'Purchases', 'Expense', 'Payment']
 
     # Годы, месяцы, дни
-    all_dates = [t['date'] for t in transactions_col.find({}, {'date': 1})]
+    all_dates = [t['date'] for t in transactions_col.find({"user_id": ObjectId(current_user.id)}, {'date': 1})]
     years = sorted({d.year for d in all_dates}, reverse=True) if all_dates else [2025]
     months = list(range(1, 13))
     days = list(range(1, 32))
 
     return render_template('dashboard.html',
-                         transactions=transactions,
-                         total_earned=total_earned, total_spent=total_spent, net_balance=net_balance,
-                         kaspi_earned=kaspi_earned, kaspi_spent=kaspi_spent,
-                         halyk_earned=halyk_earned, halyk_spent=halyk_spent,
-                         bank_filter=bank_filter,
-                         selected_categories=selected_categories,
-                         categories=categories,
-                         from_day=from_day, from_month=from_month, from_year=from_year,
-                         to_day=to_day, to_month=to_month, to_year=to_year,
-                         years=years, months=months, days=days)
-
+                           transactions=transactions,
+                           total_earned=total_earned, total_spent=total_spent, net_balance=net_balance,
+                           kaspi_earned=kaspi_earned, kaspi_spent=kaspi_spent,
+                           halyk_earned=halyk_earned, halyk_spent=halyk_spent,
+                           bank_filter=bank_filter,
+                           selected_categories=selected_categories,
+                           categories=categories,
+                           from_day=from_day, from_month=from_month, from_year=from_year,
+                           to_day=to_day, to_month=to_month, to_year=to_year,
+                           years=years, months=months, days=days)
 
 
 if __name__ == '__main__':
